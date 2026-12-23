@@ -1,7 +1,8 @@
 app:
   host: 0.0.0.0
   port: 9000
-  secret: "dummy"
+  secret: ""          # Set APP_SECRET to require authentication for reads.
+  publish_secret: ""  # Writes require a distinct APP_PUBLISH_SECRET.
   loglevel: "debug"
 metrics:
   port: 9001

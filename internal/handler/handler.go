@@ -1,135 +1,130 @@
 package handler
 
 import (
-	"io"
+	"encoding/json"
+	"errors"
 	"net/http"
+	"path"
 	"strings"
 
 	"miso/internal/config"
+	"miso/internal/provider"
 	"miso/internal/storage"
 
 	"github.com/labstack/echo/v4"
 )
 
 type Handler struct {
-	Storage storage.Storage
-	Config  config.S3
+	Storage       storage.Storage
+	Config        config.S3
+	readSecret    string
+	publishSecret string
 }
 
-func NewHandler(storage storage.Storage, config config.S3) *Handler {
-	return &Handler{
-		Storage: storage,
-		Config:  config,
+func NewHandler(s storage.Storage, cfg config.S3, readSecret, publishSecret string) *Handler {
+	// Never grant write access to the sample credential or a reader token.
+	if publishSecret == readSecret || publishSecret == "dummy" || strings.TrimSpace(publishSecret) != publishSecret {
+		publishSecret = ""
 	}
+	return &Handler{Storage: s, Config: cfg, readSecret: readSecret, publishSecret: publishSecret}
 }
 
-func (h *Handler) ListProviderVersions(c echo.Context) error {
-	namespace := c.Param("namespace")
-	typeName := c.Param("type")
-
-	prefix := "providers/" + namespace + "/" + typeName + "/"
-	keys, err := h.Storage.List(prefix)
-	if err != nil {
-		return err
+func storageError(err error) error {
+	if errors.Is(err, storage.ErrNotFound) {
+		return echo.ErrNotFound
 	}
+	return echo.NewHTTPError(http.StatusInternalServerError, "storage operation failed").SetInternal(err)
+}
 
-	versionSet := make(map[string]struct{})
-	for _, key := range keys {
-		version := strings.Split(strings.TrimPrefix(key, prefix), "/")[0]
-		versionSet[version] = struct{}{}
-	}
+func providerPrefix(c echo.Context) string {
+	return "providers/" + c.Param("namespace") + "/" + c.Param("type") + "/"
+}
 
-	versions := []map[string]interface{}{}
-	for version := range versionSet {
-		versions = append(versions, map[string]interface{}{"version": version})
-	}
+func modulePrefix(c echo.Context) string {
+	return "modules/" + c.Param("namespace") + "/" + c.Param("name") + "/" + c.Param("provider") + "/"
+}
 
-	return c.JSON(http.StatusOK, map[string]interface{}{
-		"versions": versions,
-	})
+func providerFiles(prefix, typ, version, os, arch string) (archive, sums string) {
+	platform := os + "_" + arch
+	base := "terraform-provider-" + typ + "_" + version
+	dir := prefix + version + "/" + platform + "/"
+	return dir + base + "_" + platform + ".zip", dir + base + "_SHA256SUMS"
 }
 
 func (h *Handler) DownloadProviderVersion(c echo.Context) error {
-	namespace := c.Param("namespace")
-	typeName := c.Param("type")
-	version := c.Param("version")
-	os := c.Param("os")
-	arch := c.Param("arch")
+	ctx := c.Request().Context()
+	prefix := providerPrefix(c)
+	version, os, arch := c.Param("version"), c.Param("os"), c.Param("arch")
+	data, err := h.Storage.GetBuffer(ctx, prefix+version+"/metadata.json")
+	if err != nil {
+		return storageError(err)
+	}
+	var meta provider.VersionMetadata
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "corrupt metadata").SetInternal(err)
+	}
 
-	key := "providers/" + namespace + "/" + typeName + "/" + version + "/" + os + "/" + arch + "/terraform-provider-" + typeName + "_v" + version
+	var artifact *provider.PlatformArtifact
+	for i, platform := range meta.Platforms {
+		if platform.OS == os && platform.Arch == arch {
+			artifact = &meta.Platforms[i]
+			break
+		}
+	}
+	if artifact == nil {
+		return echo.ErrNotFound
+	}
 
+	zipKey, sumsKey := providerFiles(prefix, c.Param("type"), version, os, arch)
+	if path.Base(zipKey) != artifact.Filename {
+		return echo.NewHTTPError(http.StatusInternalServerError, "invalid provider filename")
+	}
 	if h.Config.DownloadMode == "proxy" {
-		return h.proxyDownload(c, key)
+		return h.proxyDownload(c, zipKey)
 	}
 
-	downloadURL, err := h.Storage.GetPresignedURL(key)
+	downloadURL, err := h.Storage.GetPresignedURL(ctx, zipKey)
 	if err != nil {
-		return err
+		return storageError(err)
 	}
-
-	return c.JSON(http.StatusOK, map[string]interface{}{
-		"download_url": downloadURL,
-	})
-}
-
-func (h *Handler) ListModuleVersions(c echo.Context) error {
-	namespace := c.Param("namespace")
-	name := c.Param("name")
-	provider := c.Param("provider")
-
-	prefix := "modules/" + namespace + "/" + name + "/" + provider + "/"
-	keys, err := h.Storage.List(prefix)
+	sumsURL, err := h.Storage.GetPresignedURL(ctx, sumsKey)
 	if err != nil {
-		return err
+		return storageError(err)
+	}
+	sigURL, err := h.Storage.GetPresignedURL(ctx, sumsKey+".sig")
+	if err != nil {
+		return storageError(err)
 	}
 
-	versionSet := make(map[string]struct{})
-	for _, key := range keys {
-		version := strings.Split(strings.TrimPrefix(key, prefix), "/")[0]
-		versionSet[version] = struct{}{}
-	}
-
-	versions := []map[string]interface{}{}
-	for version := range versionSet {
-		versions = append(versions, map[string]interface{}{"version": version})
-	}
-
-	return c.JSON(http.StatusOK, map[string]interface{}{
-		"modules": []map[string]interface{}{
-			{"versions": versions},
-		},
+	return c.JSON(http.StatusOK, provider.Provider{
+		Protocols: meta.Protocols, OS: os, Arch: arch, Filename: artifact.Filename,
+		DownloadURL: downloadURL, SHASumsURL: sumsURL, SHASumsSignatureURL: sigURL,
+		SHASum: artifact.Shasum, SigningKeys: meta.SigningKeys,
 	})
 }
 
 func (h *Handler) DownloadModuleVersion(c echo.Context) error {
-	namespace := c.Param("namespace")
-	name := c.Param("name")
-	provider := c.Param("provider")
-	version := c.Param("version")
-
-	key := "modules/" + namespace + "/" + name + "/" + provider + "/" + version + "/module.zip"
-
+	key := modulePrefix(c) + c.Param("version") + "/module.zip"
 	if h.Config.DownloadMode == "proxy" {
 		return h.proxyDownload(c, key)
 	}
 
-	downloadURL, err := h.Storage.GetPresignedURL(key)
+	downloadURL, err := h.Storage.GetPresignedURL(c.Request().Context(), key)
 	if err != nil {
-		return err
+		return storageError(err)
 	}
-
-	return c.Redirect(http.StatusFound, downloadURL)
+	c.Response().Header().Set("X-Terraform-Get", downloadURL)
+	return c.NoContent(http.StatusNoContent)
 }
 
 func (h *Handler) proxyDownload(c echo.Context, key string) error {
-	stream, err := h.Storage.GetStream(key)
+	stream, err := h.Storage.GetStream(c.Request().Context(), key)
 	if err != nil {
-		return err
+		return storageError(err)
+	}
+	if stream == nil {
+		return echo.ErrNotFound
 	}
 	defer func() { _ = stream.Close() }()
-
-	c.Response().Header().Set(echo.HeaderContentType, echo.MIMEOctetStream)
-	c.Response().WriteHeader(http.StatusOK)
-	_, err = io.Copy(c.Response().Writer, stream)
-	return err
+	return c.Stream(http.StatusOK, echo.MIMEOctetStream, stream)
 }

@@ -44,11 +44,12 @@ tasks:
       - GOPATH=$GOPATH GOBIN={{ .GOBIN }} ${GOBIN}/golangci-lint run {{ .CLI_ARGS }}
 
   build:
-    desc: "Build"
+    desc: "Build server and CLI"
     deps:
       - deps
     cmds:
       - GOPATH=$GOPATH GOBIN={{ .GOBIN }} go build -o ${GOBIN}/miso cmd/main.go
+      - GOPATH=$GOPATH GOBIN={{ .GOBIN }} go build -o ${GOBIN}/miso-cli cmd/cli/main.go
 
   tools:
     internal: true

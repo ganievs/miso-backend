@@ -11,10 +11,11 @@ type Config struct {
 }
 
 type App struct {
-	Host     string `mapstructure:"host"`
-	Port     string `mapstructure:"port"`
-	Secret   string `mapstructure:"secret"`
-	LogLevel string `mapstructure:"loglevel"`
+	Host          string `mapstructure:"host"`
+	Port          string `mapstructure:"port"`
+	Secret        string `mapstructure:"secret"`
+	PublishSecret string `mapstructure:"publish_secret"`
+	LogLevel      string `mapstructure:"loglevel"`
 }
 
 type Metrics struct {
@@ -27,25 +28,27 @@ type S3 struct {
 }
 
 func LoadConfig(paths ...string) (*Config, error) {
-	if len(paths) != 0 {
-		for _, path := range paths {
-			viper.AddConfigPath(path)
-		}
+	v := viper.New()
+	for _, path := range paths {
+		v.AddConfigPath(path)
 	}
 
-	viper.AddConfigPath("/app/config")
-	viper.AddConfigPath("./config")
-	viper.SetConfigName("config")
-	viper.SetConfigType("yaml")
+	v.AddConfigPath("/app/config")
+	v.AddConfigPath("./config")
+	v.SetConfigName("config")
+	v.SetConfigType("yaml")
 
-	if err := viper.ReadInConfig(); err != nil {
+	if err := v.ReadInConfig(); err != nil {
 		return nil, err
 	}
-	if err := viper.BindEnv("app.secret", "APP_SECRET"); err != nil {
+	if err := v.BindEnv("app.secret", "APP_SECRET"); err != nil {
+		return nil, err
+	}
+	if err := v.BindEnv("app.publish_secret", "APP_PUBLISH_SECRET"); err != nil {
 		return nil, err
 	}
 	var config Config
-	if err := viper.Unmarshal(&config); err != nil {
+	if err := v.Unmarshal(&config); err != nil {
 		return nil, err
 	}
 

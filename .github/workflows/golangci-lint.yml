@@ -10,6 +10,17 @@ permissions:
   pull-requests: read
 
 jobs:
+  test:
+    name: Test and vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.1.7
+      - uses: actions/setup-go@v5.0.2
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+
   golangci:
     name: lint
     runs-on: ubuntu-latest

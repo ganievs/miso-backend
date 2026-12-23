@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"miso/internal/config"
+	"miso/internal/storage"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
@@ -18,7 +19,6 @@ type Storage struct {
 	client         *s3.Client
 	presignClient  *s3.PresignClient
 	bucket         string
-	requestTimeout time.Duration
 	transferClient *transfermanager.Client
 }
 
@@ -32,103 +32,57 @@ func New(config config.S3, sdkConfig aws.Config) *Storage {
 	}
 }
 
-func (s *Storage) requestContext() (context.Context, context.CancelFunc) {
-	if s.requestTimeout > 0 {
-		return context.WithTimeout(context.Background(), s.requestTimeout)
+// GetObject and HeadObject use different error types for a missing key.
+func objectError(err error) error {
+	var noKey *types.NoSuchKey
+	var notFound *types.NotFound
+	if errors.As(err, &noKey) || errors.As(err, &notFound) {
+		return storage.ErrNotFound
 	}
-	return context.Background(), func() {}
+	return err
 }
 
-func (s *Storage) GetBuffer(key string) ([]byte, error) {
-	var nsk *types.NoSuchKey
-
-	if len(key) <= 0 {
-		return nil, nil
-	}
-	ctx, cancel := s.requestContext()
-	defer cancel()
-
-	out, err := s.transferClient.GetObject(ctx, &transfermanager.GetObjectInput{
-		Bucket: &s.bucket,
-		Key:    aws.String(key),
-	})
-	if errors.As(err, &nsk) {
-		return nil, nil
-	}
+func (s *Storage) GetBuffer(ctx context.Context, key string) ([]byte, error) {
+	body, err := s.GetStream(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	if c, ok := out.Body.(io.Closer); ok {
-		defer func() { _ = c.Close() }()
-	}
-
-	return io.ReadAll(out.Body)
+	defer func() { _ = body.Close() }()
+	return io.ReadAll(body)
 }
 
-func (s *Storage) GetStream(key string) (io.ReadCloser, error) {
-	var nsk *types.NoSuchKey
-
-	if len(key) <= 0 {
-		return nil, nil
-	}
-	ctx, cancel := s.requestContext()
-	defer cancel()
-
+func (s *Storage) GetStream(ctx context.Context, key string) (io.ReadCloser, error) {
 	resp, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: &s.bucket,
 		Key:    aws.String(key),
 	})
-	if errors.As(err, &nsk) {
-		return nil, nil
+	if err != nil {
+		return nil, objectError(err)
 	}
-
-	return resp.Body, err
+	return resp.Body, nil
 }
 
-func (s *Storage) Put(key string, data io.Reader) error {
-	if len(key) <= 0 {
-		return nil
-	}
-
-	ctx, cancel := s.requestContext()
-	defer cancel()
-
+func (s *Storage) Put(ctx context.Context, key string, data io.Reader) error {
 	_, err := s.transferClient.UploadObject(ctx, &transfermanager.UploadObjectInput{
 		Bucket: &s.bucket,
 		Key:    aws.String(key),
 		Body:   data,
 	})
-
 	return err
 }
 
-func (s *Storage) Delete(key string) error {
-	if len(key) <= 0 {
-		return nil
-	}
-
-	ctx, cancel := s.requestContext()
-	defer cancel()
-
+func (s *Storage) Delete(ctx context.Context, key string) error {
 	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: &s.bucket,
 		Key:    aws.String(key),
 	})
-
 	return err
 }
 
-func (s *Storage) List(path string) ([]string, error) {
-	if len(path) <= 0 {
-		return nil, nil
-	}
-
-	ctx, cancel := s.requestContext()
-	defer cancel()
-
+func (s *Storage) List(ctx context.Context, prefix string) ([]string, error) {
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket: &s.bucket,
-		Prefix: aws.String(path),
+		Prefix: aws.String(prefix),
 	})
 
 	var objects []string
@@ -141,27 +95,26 @@ func (s *Storage) List(path string) ([]string, error) {
 			objects = append(objects, aws.ToString(obj.Key))
 		}
 	}
-
 	return objects, nil
 }
 
-func (s *Storage) GetPresignedURL(key string) (string, error) {
-	if len(key) <= 0 {
-		return "", nil
+func (s *Storage) GetPresignedURL(ctx context.Context, key string) (string, error) {
+	// Presigning alone succeeds for nonexistent objects.
+	if _, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: &s.bucket,
+		Key:    aws.String(key),
+	}); err != nil {
+		return "", objectError(err)
 	}
 
-	ctx, cancel := s.requestContext()
-	defer cancel()
-
-	presignResult, err := s.presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
+	result, err := s.presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
 		Bucket: &s.bucket,
 		Key:    aws.String(key),
 	}, func(opts *s3.PresignOptions) {
-		opts.Expires = time.Duration(10 * time.Minute)
+		opts.Expires = 10 * time.Minute
 	})
 	if err != nil {
 		return "", err
 	}
-
-	return presignResult.URL, nil
+	return result.URL, nil
 }

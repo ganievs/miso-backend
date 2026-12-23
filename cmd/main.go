@@ -28,12 +28,14 @@ func main() {
 
 	config, err := config.LoadConfig()
 	if err != nil {
-		logger.Error("Could not load config")
+		logger.Error("Could not load config", "error", err)
+		os.Exit(1)
 	}
 
 	sdkConfig, err := awsConfig.LoadDefaultConfig(context.TODO())
 	if err != nil {
-		logger.Error("Couldn't load default configuration. Have you set up your AWS account?")
+		logger.Error("Could not load AWS configuration", "error", err)
+		os.Exit(1)
 	}
 	storage := s3.New(config.S3, sdkConfig)
 
@@ -79,10 +81,10 @@ func main() {
 
 	// Register v1 handler
 	v1 := mainServer.Group("/v1")
-	h := handler.NewHandler(storage, config.S3)
+	h := handler.NewHandler(storage, config.S3, config.App.Secret, config.App.PublishSecret)
 	h.Register(v1)
 
-	// Health Rerver
+	// Health server
 	healthServer := echo.New()
 	healthServer.HideBanner = true
 	healthServer.Use(middleware.RequestLoggerWithConfig(requestLoggerConfig))
