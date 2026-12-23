@@ -3,7 +3,7 @@
 version: "3"
 
 vars:
-  GOLANGCI_LINT_VERSION: v2.12.2
+  GOLANGCI_LINT_VERSION: v2.16.0
   GOFUMPT_VERSION: v0.10.0
 env:
   GOBIN: "{{ .USER_WORKING_DIR }}/bin"
